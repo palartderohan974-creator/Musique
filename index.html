@@ -158,7 +158,7 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* stockage indisponible */ } }
 };
-const cfg = () => ({ spotifyId: '', googleId: '', offline: false, ...store.get('cfg', {}) });
+const cfg = () => ({ spotifyId: '', googleId: '', ytKey: '', offline: false, ...store.get('cfg', {}) });
 const REDIRECT = location.origin + location.pathname;
 
 let toastTimer;
@@ -406,6 +406,49 @@ const YTA = {
   }
 };
 
+/* ---------- YouTube par clé API (playlists publiques ou non répertoriées) ---------- */
+const YTK = {
+  async api(path) {
+    const key = cfg().ytKey;
+    if (!key) throw new Error('Renseigne ta clé API YouTube dans Réglages.');
+    const r = await fetch('https://www.googleapis.com/youtube/v3/' + path + '&key=' + encodeURIComponent(key));
+    if (!r.ok) {
+      let m = ''; try { const j = await r.json(); m = j.error?.errors?.[0]?.reason || j.error?.message || ''; } catch { /* corps vide */ }
+      if (m === 'quotaExceeded') throw new Error('Quota YouTube du jour atteint. Réessaie demain.');
+      if (r.status === 404 || m === 'playlistNotFound') throw new Error('Playlist introuvable ou privée. Passe-la en « non répertoriée » ou publique.');
+      if (r.status === 403 || r.status === 400) throw new Error('Clé refusée (' + (m || r.status) + '). Vérifie la clé, l’API activée et la restriction du site.');
+      throw new Error('YouTube ' + r.status + (m ? ' : ' + m : ''));
+    }
+    return r.json();
+  },
+  parseId(s) {
+    s = String(s || '').trim();
+    const m = s.match(/[?&]list=([A-Za-z0-9_-]+)/);
+    if (m) return m[1];
+    return /^[A-Za-z0-9_-]{12,}$/.test(s) ? s : null;
+  },
+  async playlist(id) {
+    const j = await YTK.api('playlists?part=snippet&id=' + encodeURIComponent(id));
+    const it = j.items?.[0];
+    if (!it) throw new Error('Playlist introuvable ou privée. Passe-la en « non répertoriée » ou publique.');
+    return it.snippet.title;
+  },
+  async items(id) {
+    const out = []; let pt = '';
+    do {
+      const j = await YTK.api('playlistItems?part=snippet,contentDetails&maxResults=50&playlistId=' + encodeURIComponent(id) + (pt ? '&pageToken=' + pt : ''));
+      for (const it of j.items) {
+        const s = it.snippet;
+        if (!s || /^(Deleted|Private) video$/.test(s.title)) continue;
+        const p = parseYtTitle(s.title, s.videoOwnerChannelTitle);
+        out.push({ title: p.title, artist: p.artist, dur: 0, vid: it.contentDetails?.videoId || s.resourceId?.videoId });
+      }
+      pt = j.nextPageToken || '';
+    } while (pt);
+    return out.filter(x => x.vid);
+  }
+};
+
 /* ---------- Modèle de piste ---------- */
 function mkTrack(x, svc) {
   return { id: uid(), title: x.title, artist: x.artist, dur: x.dur || 0, sources: svc === 'spotify' ? { spotify: x.uri } : { youtube: x.vid }, pref: svc === 'spotify' ? 'spotify' : null };
@@ -598,12 +641,15 @@ function viewImport() {
       '<label class="pick"><input type="checkbox" data-change="pick" data-svc="' + svc + '" data-id="' + esc(r.id) + '"' + (S.sel[svc].has(r.id) ? ' checked' : '') + '><span>' + esc(r.name) + (r.count != null ? ' <span class="muted">(' + r.count + ')</span>' : '') + '</span></label>').join('') + '</div>' +
       '<div class="row"><button class="btn primary" id="imp-' + svc + '" data-act="importgo" data-svc="' + svc + '"' + (S.sel[svc].size ? '' : ' disabled') + '>Importer la sélection (' + S.sel[svc].size + ')</button></div>'
       : '<p class="muted">Aucune playlist trouvée sur ce compte.</p>') : '';
-    return '<section class="card"><div class="bar"><h3>' + LBL[svc] + '</h3><span class="pill ' + (conn ? 'ok' : '') + '">' + (conn ? 'Connecté' : 'Non connecté') + '</span></div>' +
+    return '<section class="card"><div class="bar"><h3>' + (svc === 'youtube' ? 'YouTube : connexion Google (facultatif)' : 'Spotify') + '</h3><span class="pill ' + (conn ? 'ok' : '') + '">' + (conn ? 'Connecté' : 'Non connecté') + '</span></div>' +
       '<div class="row wrap"><button class="btn" data-act="login" data-svc="' + svc + '">' + (conn ? 'Reconnecter' : 'Se connecter') + '</button>' +
       '<button class="btn primary" data-act="loadpl" data-svc="' + svc + '"' + (conn ? '' : ' disabled') + '>Voir mes playlists</button></div>' + list + '</section>';
   };
-  const miss = (!cfg().spotifyId || !cfg().googleId) ? '<p class="muted small">Il faut d’abord saisir tes identifiants (Client ID) dans l’onglet Réglages. Le guide pas à pas est dans le fichier LISEZMOI.</p>' : '';
-  return '<h2>Importer depuis un service</h2><p class="muted">Les playlists importées sont copiées dans l’appli. YouTube sert de catalogue (titres, artistes) et ne lit rien : pour écouter, relie les titres à Spotify (Premium, sans pub) ou à tes fichiers.</p>' + miss + card('spotify') + card('youtube');
+  const miss = !cfg().spotifyId ? '<p class="muted small">Il faut d’abord saisir ton Client ID Spotify et ta clé API YouTube dans l’onglet Réglages. Le guide pas à pas est dans le fichier LISEZMOI.</p>' : '';
+  return '<h2>Importer depuis un service</h2><p class="muted">Les playlists importées sont copiées dans l’appli. YouTube sert de catalogue (titres, artistes) et ne lit rien : pour écouter, relie les titres à Spotify (Premium, sans pub) ou à tes fichiers.</p>' + miss + card('spotify') +
+    '<section class="card"><h3>YouTube : importer avec un lien</h3><p class="muted small">Colle le lien d’une playlist YouTube publique ou non répertoriée. Une clé API (Réglages) est nécessaire.</p>' +
+    '<label class="field">Lien de la playlist<input type="text" id="ytlink" inputmode="url" placeholder="https://www.youtube.com/playlist?list=…" autocomplete="off" autocapitalize="off" spellcheck="false"></label>' +
+    '<div class="row"><button class="btn primary" data-act="ytlink">Importer</button></div></section>' + card('youtube');
 }
 function viewFiles() {
   const rows = S.files.map(f =>
@@ -622,7 +668,8 @@ function viewSettings() {
     '<p class="muted small">Adresse de redirection à déclarer dans ton application Spotify, exactement comme ci-dessous :</p>' +
     '<div class="row"><code class="uri">' + esc(REDIRECT) + '</code><button class="btn" data-act="copyuri">Copier</button></div>' +
     (store.get('sp_tok', null) ? '<div class="row"><button class="btn" data-act="splogout">Déconnecter Spotify</button></div>' : '') + '</section>' +
-    '<section class="card"><h3>YouTube (Google)</h3>' + field('Client ID OAuth', 'googleId', c.googleId) +
+    '<section class="card"><h3>YouTube (Google)</h3>' + field('Clé API (pour importer par lien)', 'ytKey', c.ytKey) +
+    '<p class="muted small">Facultatif : une connexion Google permet aussi d’importer tes playlists privées et d’exporter vers YouTube.</p>' + field('Client ID OAuth (facultatif)', 'googleId', c.googleId) +
     '<p class="muted small">Origine JavaScript autorisée à déclarer chez Google : <code>' + esc(location.origin) + '</code></p></section>' +
     '<section class="card"><h3>Écoute</h3><label class="pick"><input type="checkbox" data-change="cfg" data-key="offline"' + (c.offline ? ' checked' : '') + '><span>Mode hors connexion : ne lire que les fichiers de l’appareil</span></label></section>';
 }
@@ -815,6 +862,18 @@ const A = {
     render();
   },
   importgo(b) { importSel(b.dataset.svc); },
+  async ytlink() {
+    const id = YTK.parseId($('#ytlink')?.value);
+    if (!id) return toast('Colle un lien de playlist YouTube (il contient « list= »).');
+    if (!navigator.onLine) return toast('Une connexion est nécessaire.');
+    progressSheet('Import depuis YouTube'); prog(0, 1); say('Lecture de la playlist…');
+    try {
+      const name = await YTK.playlist(id), items = await YTK.items(id);
+      const p = { id: uid(), name, created: Date.now(), pref: 'auto', tracks: items.map(x => mkTrack(x, 'youtube')) };
+      await savePl(p); S.pls.push(p); prog(1); say('Terminé.'); logLine(name + ' : ' + items.length + ' titres');
+    } catch (e) { say('Échec.'); logLine(e.message); }
+    $('#pgx').disabled = false; render();
+  },
   async fdel(b) {
     if (!confirm('Supprimer ce fichier de la bibliothèque ?')) return;
     await DB.del('files', b.dataset.id); S.files = S.files.filter(f => f.id !== b.dataset.id); render();
