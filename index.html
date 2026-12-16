@@ -99,6 +99,9 @@ input[type=text]{width:100%;min-height:44px;padding:0 12px;border-radius:10px;bo
 progress{width:100%;height:10px;accent-color:var(--accent)}
 #dock{position:fixed;left:0;right:0;bottom:0;background:var(--surface);border-top:1px solid var(--line);z-index:20;padding-bottom:env(safe-area-inset-bottom,0px)}
 #dock .in{max-width:760px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+#ytwrap{display:none;aspect-ratio:16/9;max-width:100%;max-height:190px;margin:8px auto 0;background:#000;border-radius:10px;overflow:hidden}
+body.yt-on #ytwrap{display:block}
+#ytwrap iframe{width:100%;height:100%;display:block;border:0}
 .np{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;padding-top:8px}
 .ctl{display:flex;gap:2px;align-items:center}
 .ctl .main{background:var(--accent);color:var(--accent-fg)}
@@ -124,6 +127,7 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
 
 <div id="dock">
   <div class="in">
+    <div id="ytwrap"><div id="ytplayer"></div></div>
     <div id="player"></div>
     <nav id="tabs" class="tabs" aria-label="Navigation"></nav>
   </div>
@@ -427,6 +431,11 @@ const YTK = {
     if (m) return m[1];
     return /^[A-Za-z0-9_-]{12,}$/.test(s) ? s : null;
   },
+  async search(t) {
+    const q = encodeURIComponent((firstArtist(t.artist) + ' ' + t.title).trim());
+    const j = await YTK.api('search?part=snippet&type=video&videoCategoryId=10&maxResults=3&q=' + q);
+    return j.items?.[0]?.id?.videoId || null;
+  },
   async playlist(id) {
     const j = await YTK.api('playlists?part=snippet&id=' + encodeURIComponent(id));
     const it = j.items?.[0];
@@ -451,9 +460,9 @@ const YTK = {
 
 /* ---------- Modèle de piste ---------- */
 function mkTrack(x, svc) {
-  return { id: uid(), title: x.title, artist: x.artist, dur: x.dur || 0, sources: svc === 'spotify' ? { spotify: x.uri } : { youtube: x.vid }, pref: svc === 'spotify' ? 'spotify' : null };
+  return { id: uid(), title: x.title, artist: x.artist, dur: x.dur || 0, sources: svc === 'spotify' ? { spotify: x.uri } : { youtube: x.vid }, pref: svc };
 }
-const availableSources = t => ['local', 'spotify'].filter(k => k === 'local' ? (t.sources.local && fileById(t.sources.local)) : t.sources[k]);
+const availableSources = t => ['local', 'youtube', 'spotify'].filter(k => k === 'local' ? (t.sources.local && fileById(t.sources.local)) : t.sources[k]);
 const playable = t => offlineNow() ? availableSources(t).filter(k => k === 'local') : availableSources(t);
 function chooseSource(t) {
   const a = playable(t);
@@ -468,8 +477,30 @@ const countSources = p => {
 
 /* ---------- Lecteur ---------- */
 const audio = $('#audio');
-let curUrl = null, spPlayer = null, spDevice = null, spReady = null, spLast = null;
+let curUrl = null, yt = null, ytReady = null, spPlayer = null, spDevice = null, spReady = null, spLast = null;
 
+function ytEnsure() {
+  if (ytReady) return ytReady;
+  ytReady = new Promise((res, rej) => {
+    window.onYouTubeIframeAPIReady = () => {
+      yt = new window.YT.Player('ytplayer', {
+        width: '100%', height: '100%', playerVars: { playsinline: 1, rel: 0, origin: location.origin },
+        events: {
+          onReady: () => res(yt),
+          onStateChange: e => {
+            if (P.src !== 'youtube') return;
+            if (e.data === 1) { P.playing = true; renderPlayer(); }
+            else if (e.data === 2) { P.playing = false; renderPlayer(); }
+            else if (e.data === 0) step(1);
+          },
+          onError: e => { toast('YouTube : cette vidéo ne peut pas être lue (code ' + e.data + ').'); step(1); }
+        }
+      });
+    };
+    loadScript('https://www.youtube.com/iframe_api').catch(err => { ytReady = null; rej(err); });
+  });
+  return ytReady;
+}
 function spEnsure() {
   if (spReady) return spReady;
   spReady = new Promise((res, rej) => {
@@ -495,7 +526,40 @@ function onSpState(s) {
   }
   spLast = s; renderPlayer();
 }
-async function spPlay(uri) {
+const SP_REMOTE = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let spUsed = false;
+async function spRemotePlay(uris) {
+  const d = await SPA.api('/me/player/devices');
+  const list = d?.devices || [];
+  if (!list.length) throw new Error('Ouvre l’appli Spotify sur ton iPhone, lance un titre une seconde, puis reviens ici.');
+  const dev = list.find(x => x.is_active) || list.find(x => x.type === 'Smartphone') || list[0];
+  await SPA.api('/me/player/play?device_id=' + dev.id, { method: 'PUT', body: JSON.stringify({ uris: uris.slice(0, 100) }) });
+  spUsed = true;
+}
+function spToggle() {
+  if (SP_REMOTE) { SPA.api('/me/player/' + (P.playing ? 'pause' : 'play'), { method: 'PUT' }).then(() => { P.playing = !P.playing; renderPlayer(); }).catch(e => toast(e.message)); }
+  else if (spPlayer) spPlayer.togglePlay();
+}
+function spSeek(s) {
+  if (SP_REMOTE) SPA.api('/me/player/seek?position_ms=' + Math.round(s * 1000), { method: 'PUT' }).catch(() => {});
+  else if (spPlayer) spPlayer.seek(s * 1000);
+}
+async function spPoll() {
+  if (!SP_REMOTE || P.src !== 'spotify' || P.i < 0) return;
+  let s; try { s = await SPA.api('/me/player'); } catch { return; }
+  if (!s || !s.item || P.src !== 'spotify') return;
+  const was = P.playing; P.playing = !!s.is_playing;
+  setProgress(s.progress_ms / 1000, s.item.duration_ms / 1000);
+  if (s.item.uri !== P.queue[P.i]?.sources.spotify) {
+    const j = P.queue.findIndex((t, idx) => idx > P.i && chooseSource(t) === 'spotify' && t.sources.spotify === s.item.uri);
+    if (j >= 0) { P.i = j; renderPlayer(); markCurrent(); mediaMeta(P.queue[j]); return; }
+  }
+  if (!s.is_playing && was && (s.progress_ms === 0 || s.progress_ms >= s.item.duration_ms - 2000)) { step(1); return; }
+  if (was !== P.playing) renderPlayer();
+}
+setInterval(spPoll, 3000);
+async function spPlay(uri, run) {
+  if (SP_REMOTE) return spRemotePlay(run && run.length ? run : [uri]);
   await spEnsure();
   try { await spPlayer.activateElement?.(); } catch { /* ignoré */ }
   await SPA.api('/me/player/play?device_id=' + spDevice, { method: 'PUT', body: JSON.stringify({ uris: [uri] }) });
@@ -509,9 +573,11 @@ function startQueue(tracks, i = 0, shuf = false) {
 }
 function haltAll() {
   try { audio.pause(); } catch { /* ignoré */ }
+  try { yt?.pauseVideo(); } catch { /* ignoré */ }
   try { spPlayer?.pause(); } catch { /* ignoré */ }
+  if (SP_REMOTE && spUsed) SPA.api('/me/player/pause', { method: 'PUT' }).catch(() => {});
   P.queue = []; P.i = -1; P.src = null; P.playing = false;
-  renderPlayer(); markCurrent();
+  document.body.classList.remove('yt-on'); renderPlayer(); markCurrent();
 }
 async function playAt(i, dir = 1) {
   let k = i;
@@ -519,8 +585,11 @@ async function playAt(i, dir = 1) {
   if (k < 0 || k >= P.queue.length) return haltAll();
   const t = P.queue[k], src = chooseSource(t);
   P.i = k; P.src = src; P.pos = 0; P.dur = t.dur || 0; P.playing = false;
+  document.body.classList.toggle('yt-on', src === 'youtube');
+  if (src !== 'youtube' && yt) { try { yt.pauseVideo(); } catch { /* ignoré */ } }
   if (src !== 'local') audio.pause();
   if (src !== 'spotify' && spPlayer) { try { spPlayer.pause(); } catch { /* ignoré */ } }
+  if (src !== 'spotify' && SP_REMOTE && spUsed) SPA.api('/me/player/pause', { method: 'PUT' }).catch(() => {});
   renderPlayer(); markCurrent(); mediaMeta(t);
   try {
     if (src === 'local') {
@@ -528,8 +597,12 @@ async function playAt(i, dir = 1) {
       if (!f) throw new Error('Fichier introuvable sur cet appareil.');
       if (curUrl) URL.revokeObjectURL(curUrl);
       curUrl = URL.createObjectURL(f.blob); audio.src = curUrl; await audio.play();
+    } else if (src === 'youtube') {
+      const p = await ytEnsure(); p.loadVideoById(t.sources.youtube);
     } else {
-      await spPlay(t.sources.spotify);
+      const run = [];
+      for (let q = k; q < P.queue.length && run.length < 100; q++) { if (chooseSource(P.queue[q]) !== 'spotify') break; run.push(P.queue[q].sources.spotify); }
+      await spPlay(t.sources.spotify, run);
     }
   } catch (e) { toast(e.message || 'Lecture impossible.'); }
 }
@@ -537,14 +610,16 @@ const step = dir => playAt(P.i + dir, dir);
 function toggle() {
   if (P.i < 0) return;
   if (P.src === 'local') audio.paused ? audio.play() : audio.pause();
-  else if (P.src === 'spotify' && spPlayer) spPlayer.togglePlay();
+  else if (P.src === 'youtube' && yt) yt.getPlayerState() === 1 ? yt.pauseVideo() : yt.playVideo();
+  else if (P.src === 'spotify') spToggle();
 }
 function seekTo(s) {
   if (P.src === 'local') audio.currentTime = s;
-  else if (P.src === 'spotify' && spPlayer) spPlayer.seek(s * 1000);
+  else if (P.src === 'youtube' && yt) yt.seekTo(s, true);
+  else if (P.src === 'spotify') spSeek(s);
 }
-audio.addEventListener('play', () => { if (P.src === 'local') { P.playing = true; renderPlayer(); } });
-audio.addEventListener('pause', () => { if (P.src === 'local') { P.playing = false; renderPlayer(); } });
+audio.addEventListener('play', () => { if (P.src === 'local') { P.playing = true; renderPlayer(); } if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
+audio.addEventListener('pause', () => { if (P.src === 'local') { P.playing = false; renderPlayer(); } if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; });
 audio.addEventListener('ended', () => step(1));
 
 function mediaMeta(t) {
@@ -555,6 +630,7 @@ function mediaMeta(t) {
     navigator.mediaSession.setActionHandler('nexttrack', () => step(1));
     navigator.mediaSession.setActionHandler('play', () => { if (!P.playing) toggle(); });
     navigator.mediaSession.setActionHandler('pause', () => { if (P.playing) toggle(); });
+    navigator.mediaSession.setActionHandler('seekto', e => { if (e.seekTime != null) seekTo(e.seekTime); });
   } catch { /* non supporté */ }
 }
 function setProgress(pos, dur) {
@@ -566,6 +642,7 @@ function setProgress(pos, dur) {
 setInterval(() => {
   if (P.i < 0) return;
   if (P.src === 'local') setProgress(audio.currentTime, audio.duration);
+  else if (P.src === 'youtube' && yt?.getCurrentTime) setProgress(yt.getCurrentTime(), yt.getDuration());
   else if (P.src === 'spotify' && spPlayer) spPlayer.getCurrentState().then(s => { if (s && P.src === 'spotify') setProgress(s.position / 1000, s.duration / 1000); });
 }, 500);
 
@@ -599,7 +676,7 @@ function viewPlaylists() {
   const cards = S.pls.map(x => {
     const c = countSources(x);
     return '<li><button class="card plcard" data-act="open" data-id="' + x.id + '"><b>' + esc(x.name) + '</b><span class="muted">' + x.tracks.length + ' titres</span><span class="minis">' +
-      ['spotify', 'youtube', 'local'].filter(k => c[k]).map(k => '<span class="mini ' + k + '">' + (k === 'youtube' ? 'YouTube (catalogue)' : LBL[k]) + ' ' + c[k] + '</span>').join('') + '</span></button></li>';
+      ['spotify', 'youtube', 'local'].filter(k => c[k]).map(k => '<span class="mini ' + k + '">' + LBL[k] + ' ' + c[k] + '</span>').join('') + '</span></button></li>';
   }).join('');
   return '<div class="bar"><h2>Mes playlists</h2><button class="btn primary" data-act="newpl">Nouvelle</button></div>' +
     (S.pls.length ? '<ul class="grid">' + cards + '</ul>' :
@@ -617,7 +694,7 @@ function trackRow(t, i) {
     chip + '<button class="icon" data-act="rm" data-i="' + i + '" aria-label="Retirer">' + I.x + '</button></li>';
 }
 function viewDetail(p) {
-  const segs = [['auto', 'Auto'], ['spotify', 'Spotify'], ['local', 'Fichiers']];
+  const segs = [['auto', 'Auto'], ['spotify', 'Spotify'], ['youtube', 'YouTube'], ['local', 'Fichiers']];
   return '<div class="bar"><button class="icon" data-act="back" aria-label="Retour">' + I.back + '</button><h2 style="flex:1">' + esc(p.name) + '</h2></div>' +
     '<p class="muted">' + p.tracks.length + ' titres</p>' +
     '<div class="row wrap"><button class="btn primary" data-act="playall">' + I.play + ' Lecture</button><button class="btn" data-act="shuffle">' + I.shuffle + ' Aléatoire</button></div>' +
@@ -627,6 +704,7 @@ function viewDetail(p) {
     '<button class="btn ghost" data-act="exp" data-svc="spotify">Exporter vers Spotify</button>' +
     '<button class="btn ghost" data-act="exp" data-svc="youtube">Exporter vers YouTube</button>' +
     '<button class="btn ghost" data-act="matchsp">Relier à Spotify</button>' +
+    '<button class="btn ghost" data-act="matchyt">Relier à YouTube</button>' +
     '<button class="btn ghost" data-act="assoc">Associer mes fichiers</button>' +
     '<button class="btn ghost" data-act="addlib">Ajouter des fichiers</button>' +
     '<button class="btn ghost" data-act="renpl">Renommer</button>' +
@@ -646,7 +724,7 @@ function viewImport() {
       '<button class="btn primary" data-act="loadpl" data-svc="' + svc + '"' + (conn ? '' : ' disabled') + '>Voir mes playlists</button></div>' + list + '</section>';
   };
   const miss = !cfg().spotifyId ? '<p class="muted small">Il faut d’abord saisir ton Client ID Spotify et ta clé API YouTube dans l’onglet Réglages. Le guide pas à pas est dans le fichier LISEZMOI.</p>' : '';
-  return '<h2>Importer depuis un service</h2><p class="muted">Les playlists importées sont copiées dans l’appli. YouTube sert de catalogue (titres, artistes) et ne lit rien : pour écouter, relie les titres à Spotify (Premium, sans pub) ou à tes fichiers.</p>' + miss + card('spotify') +
+  return '<h2>Importer depuis un service</h2><p class="muted">Les playlists importées sont copiées dans l’appli. Tu pourras ensuite les exporter vers l’autre service et choisir, titre par titre, de les écouter via Spotify, YouTube ou tes fichiers.</p>' + miss + card('spotify') +
     '<section class="card"><h3>YouTube : importer avec un lien</h3><p class="muted small">Colle le lien d’une playlist YouTube publique ou non répertoriée. Une clé API (Réglages) est nécessaire.</p>' +
     '<label class="field">Lien de la playlist<input type="text" id="ytlink" inputmode="url" placeholder="https://www.youtube.com/playlist?list=…" autocomplete="off" autocapitalize="off" spellcheck="false"></label>' +
     '<div class="row"><button class="btn primary" data-act="ytlink">Importer</button></div></section>' + card('youtube');
@@ -671,7 +749,8 @@ function viewSettings() {
     '<section class="card"><h3>YouTube (Google)</h3>' + field('Clé API (pour importer par lien)', 'ytKey', c.ytKey) +
     '<p class="muted small">Facultatif : une connexion Google permet aussi d’importer tes playlists privées et d’exporter vers YouTube.</p>' + field('Client ID OAuth (facultatif)', 'googleId', c.googleId) +
     '<p class="muted small">Origine JavaScript autorisée à déclarer chez Google : <code>' + esc(location.origin) + '</code></p></section>' +
-    '<section class="card"><h3>Écoute</h3><label class="pick"><input type="checkbox" data-change="cfg" data-key="offline"' + (c.offline ? ' checked' : '') + '><span>Mode hors connexion : ne lire que les fichiers de l’appareil</span></label></section>';
+    '<section class="card"><h3>Écoute</h3><label class="pick"><input type="checkbox" data-change="cfg" data-key="offline"' + (c.offline ? ' checked' : '') + '><span>Mode hors connexion : ne lire que les fichiers de l’appareil</span></label></section>' +
+    '<section class="card"><h3>Écran verrouillé et arrière-plan</h3><p class="muted small">Fichiers audio : la lecture continue écran éteint, avec les commandes sur l’écran de verrouillage. Spotify sur iPhone : l’appli lance la lecture dans l’appli Spotify (ouvre-la une fois avant) et la musique continue alors en arrière-plan. YouTube : le lecteur intégré s’arrête quand l’écran se verrouille, c’est une limite de YouTube.</p></section>';
 }
 
 /* ---------- Fenêtre modale et progression ---------- */
@@ -692,7 +771,7 @@ async function importSel(svc) {
     say('Lecture de « ' + meta.name + ' »…');
     try {
       const items = await api.items(id);
-      const p = { id: uid(), name: meta.name, created: Date.now(), pref: svc === 'spotify' ? 'spotify' : 'auto', tracks: items.map(x => mkTrack(x, svc)) };
+      const p = { id: uid(), name: meta.name, created: Date.now(), pref: svc, tracks: items.map(x => mkTrack(x, svc)) };
       await savePl(p); S.pls.push(p); logLine(meta.name + ' : ' + items.length + ' titres');
     } catch (e) { logLine(meta.name + ' : ' + e.message); }
     prog(++k);
@@ -754,6 +833,25 @@ async function linkSpotify(list, withSheet) {
   if (withSheet) { prog(list.length); say(ok + ' titre(s) relié(s) à Spotify.'); if (stop) logLine('Arrêt : ' + stop); $('#pgx').disabled = false; }
   else toast(ok ? 'Relié à Spotify (≈ à vérifier).' : (stop || 'Introuvable sur Spotify.'));
   return ok;
+}
+
+async function linkYoutube(list) {
+  if (!navigator.onLine) throw new Error('Une connexion est nécessaire pour chercher sur YouTube.');
+  if (!cfg().ytKey) throw new Error('Renseigne ta clé API YouTube dans Réglages.');
+  let ok = 0, stop = '';
+  progressSheet('Recherche sur YouTube'); prog(0, list.length);
+  for (let k = 0; k < list.length; k++) {
+    const t = list[k];
+    say('Titre ' + (k + 1) + ' sur ' + list.length + ' : ' + t.title); prog(k);
+    if (stop || t.sources.youtube) continue;
+    try {
+      const v = await YTK.search(t);
+      if (v) { t.sources.youtube = v; (t.guess ||= {}).youtube = true; ok++; }
+      else logLine('Introuvable : ' + t.title);
+    } catch (e) { stop = e.message; }
+  }
+  prog(list.length); say(ok + ' titre(s) relié(s) à YouTube.'); if (stop) logLine('Arrêt : ' + stop);
+  $('#pgx').disabled = false; return ok;
 }
 
 /* ---------- Fichiers locaux ---------- */
@@ -822,6 +920,7 @@ const A = {
   exp(b) { exportTo(b.dataset.svc); },
   async link(b) { const p = pl(); await linkSpotify([p.tracks[+b.dataset.i]], false); await savePl(p); render(); },
   async matchsp() { const p = pl(); await linkSpotify(p.tracks, true); await savePl(p); render(); },
+  async matchyt() { const p = pl(); await linkYoutube(p.tracks); await savePl(p); render(); },
   async assoc() {
     const p = pl(); let n = 0;
     for (const t of p.tracks) {
@@ -869,7 +968,7 @@ const A = {
     progressSheet('Import depuis YouTube'); prog(0, 1); say('Lecture de la playlist…');
     try {
       const name = await YTK.playlist(id), items = await YTK.items(id);
-      const p = { id: uid(), name, created: Date.now(), pref: 'auto', tracks: items.map(x => mkTrack(x, 'youtube')) };
+      const p = { id: uid(), name, created: Date.now(), pref: 'youtube', tracks: items.map(x => mkTrack(x, 'youtube')) };
       await savePl(p); S.pls.push(p); prog(1); say('Terminé.'); logLine(name + ' : ' + items.length + ' titres');
     } catch (e) { say('Échec.'); logLine(e.message); }
     $('#pgx').disabled = false; render();
