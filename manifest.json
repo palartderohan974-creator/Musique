@@ -1,0 +1,13 @@
+{
+  "name": "Ma musique",
+  "short_name": "Musique",
+  "description": "Lecteur de musique personnel : playlists Spotify et YouTube, fichiers hors connexion.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#12141a",
+  "theme_color": "#12141a",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
